@@ -5,6 +5,12 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
+try:
+    from architecture import infer_block_count_from_lora_keys
+except ImportError:
+    from .architecture import infer_block_count_from_lora_keys
+
+
 
 MAIN_BLOCK_PATTERNS = [
     re.compile(r"^lora_unet[._]blocks[._](\d+)(?:[._]|$)", re.IGNORECASE),
@@ -272,9 +278,18 @@ def format_filter_report(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _lora_block_count(path: Path) -> int:
+    from safetensors import safe_open
+
+    _validate_lora_path(path)
+    with safe_open(str(path), framework="pt", device="cpu") as opened:
+        return infer_block_count_from_lora_keys(opened.keys())
+
+
 def analyze_lora_strengths(path: Path) -> dict:
     """Return a descriptive block/layer tensor-norm report for one UNet LoRA."""
     metadata = read_lora_metadata(path)
+    block_count = _lora_block_count(path)
     block_norms = analyze_lora_block_norms(path)
     layer_norms = analyze_lora_layer_norms(path)
     block_layer_norms = analyze_lora_block_layer_norms(path)
@@ -282,13 +297,14 @@ def analyze_lora_strengths(path: Path) -> dict:
     mean_norm = sum(positive_norms) / len(positive_norms) if positive_norms else 0.0
     relative_strengths = {
         index: (block_norms.get(index, 0.0) / mean_norm * 100.0 if mean_norm > 0.0 else 0.0)
-        for index in range(28)
+        for index in range(block_count)
     }
     item = {
         "path": str(path),
         "metadata_keys": sorted(metadata.keys()),
         "metadata_summary": summarize_lora_metadata(metadata),
         "metadata": dict(sorted(metadata.items())),
+        "block_count": block_count,
         "mean_norm": mean_norm,
         "active_blocks": sum(1 for value in block_norms.values() if value > 0.0),
         "block_norms": block_norms,
@@ -316,6 +332,7 @@ def format_lora_strength_report(report: dict, metadata_value_max: int | None = 4
                 f"LoRA {lora_index}: {path.name}",
                 f"  Path: {item.get('path', '')}",
                 f"  Mean active block norm: {item.get('mean_norm', 0.0):.6g}",
+                f"  Block architecture: {item.get('block_count', 28)} blocks",
                 "",
                 "  Metadata Summary:",
             ]
@@ -363,7 +380,7 @@ def format_lora_strength_report(report: dict, metadata_value_max: int | None = 4
             lines.append(f"    {layer:<10} {_bar(percent)} {percent:5.1f}% norm={norm:.6g}")
         lines.append("")
         lines.append("  Block Overview:")
-        for block_index in range(28):
+        for block_index in range(int(item.get("block_count", 28))):
             norm = float(block_norms.get(block_index, 0.0))
             relative = float(relative_strengths.get(block_index, 0.0))
             lines.append(
