@@ -4,12 +4,35 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from lora_tools import detect_lora_group
-from merge_engine import (
-    MergeError,
-    _normalize_key_to_model_diffusion,
-    _normalize_key_to_net,
-)
+try:
+    from lora_tools import detect_lora_group
+    from merge_engine import (
+        MergeError,
+        _normalize_key_to_model_diffusion,
+        _normalize_key_to_net,
+    )
+except ImportError:
+    from .lora_tools import detect_lora_group
+    from .merge_engine import (
+        MergeError,
+        _normalize_key_to_model_diffusion,
+        _normalize_key_to_net,
+    )
+
+try:
+    from .architecture import (
+        infer_block_count_from_checkpoint_keys,
+        infer_block_count_from_lora_keys,
+        remap_lora_key,
+        map_block_index,
+    )
+except ImportError:
+    from architecture import (
+        infer_block_count_from_checkpoint_keys,
+        infer_block_count_from_lora_keys,
+        remap_lora_key,
+        map_block_index,
+    )
 
 
 ProgressCallback = Callable[[str, int, int], None]
@@ -45,33 +68,176 @@ class NpLoraOptions:
     mu: float = 0.5
 
 
+def _remap_lora_tensors(
+    tensors: dict,
+    source_block_count: int,
+    target_block_count: int,
+) -> dict:
+    """Remap LoRA block keys from source architecture to target architecture."""
+    if source_block_count == target_block_count:
+        return dict(tensors)
+
+    result = {}
+    for key, tensor in tensors.items():
+        remapped_key = remap_lora_key(
+            key,
+            source_block_count,
+            target_block_count,
+        )
+        if remapped_key is None:
+            continue
+        if remapped_key in result:
+            raise MergeError(
+                f"LoRA key collision during 28/40 remapping: "
+                f"{key} -> {remapped_key}"
+            )
+        result[remapped_key] = tensor
+    return result
+
+
+def _remap_strengths_to_target(
+    strengths: dict[int, float],
+    source_block_count: int,
+    target_block_count: int,
+) -> dict[int, float]:
+    """Convert strengths into the target architecture.
+
+    The current Forge UI exposes 40 block controls. For backward-compatible
+    direct engine use, a strength map containing only indices 0-27 is treated
+    as source-architecture indexed instead.
+    """
+    if not strengths:
+        return {}
+
+    ui_40_space = any(int(index) >= 28 for index in strengths)
+
+    source_strengths = {}
+
+    if ui_40_space:
+        for source_index in range(source_block_count):
+            ui_index = map_block_index(
+                source_index,
+                source_block_count,
+                40,
+            )
+            source_strengths[source_index] = (
+                float(strengths.get(ui_index, 0.0))
+                if ui_index is not None
+                else 0.0
+            )
+    else:
+        source_strengths = {
+            int(index): float(value)
+            for index, value in strengths.items()
+            if 0 <= int(index) < source_block_count
+        }
+
+    result = {}
+    for source_index, strength in source_strengths.items():
+        target_index = map_block_index(
+            source_index,
+            source_block_count,
+            target_block_count,
+        )
+        if target_index is not None:
+            result[target_index] = strength
+
+    return result
+
+
+def _effective_lora_architecture(
+    block_counts: list[int],
+    strength_maps: list[dict[int, float]] | None = None,
+) -> int:
+    """Choose the output architecture for a LoRA operation.
+
+    A native 40-block LoRA can be sparse and contain only block indices
+    0-27, making key-based detection ambiguous. Forge exposes 40 block
+    strength slots, so a strength map containing any 28-39 index is also
+    authoritative evidence that the requested operation is 40-block.
+    """
+    if any(count == 40 for count in block_counts):
+        return 40
+
+    if strength_maps:
+        if any(
+            any(int(index) >= 28 for index in strengths)
+            for strengths in strength_maps
+        ):
+            return 40
+
+    return 28
+
+
 def merge_loras(options: LoraMergeOptions, progress: ProgressCallback | None = None) -> None:
     if progress is None:
         progress = lambda _message, _done, _total: None
     if len(options.loras) < 2:
         raise MergeError("Select at least two LoRAs.")
+
     for index, item in enumerate(options.loras, start=1):
         _validate_safetensors(item.path, f"LoRA {index}")
     _validate_output(options.output_path)
 
-    loaded_loras = []
+    loaded = []
     metadata = {}
+
+    detected_counts = []
+
+    raw_items = []
     for index, item in enumerate(options.loras, start=1):
-        tensors, loaded_metadata = _load_safetensors(item.path, progress, f"Loading LoRA {index}")
+        tensors, loaded_metadata = _load_safetensors(
+            item.path,
+            progress,
+            f"Loading LoRA {index}",
+        )
         if index == 1:
             metadata = loaded_metadata
-        loaded_loras.append((item, tensors))
+
+        source_count = infer_block_count_from_lora_keys(tensors.keys())
+        detected_counts.append(source_count)
+        raw_items.append((item, tensors, source_count))
+
+    target_count = _effective_lora_architecture(
+        detected_counts,
+        [item.strengths for item, _tensors, _count in raw_items],
+    )
+
+    for item, tensors, source_count in raw_items:
+        remapped_tensors = _remap_lora_tensors(
+            tensors,
+            source_count,
+            target_count,
+        )
+        remapped_strengths = _remap_strengths_to_target(
+            item.strengths,
+            source_count,
+            target_count,
+        )
+        remapped_item = LoraMergeInput(
+            path=item.path,
+            strengths=remapped_strengths,
+        )
+        loaded.append((remapped_item, remapped_tensors))
 
     result = {}
     metadata = dict(metadata)
     metadata["anima_lora_merge"] = ";".join(
-        f"lora{index}={item.path.name}" for index, item in enumerate(options.loras, start=1)
+        f"lora{index}={item.path.name}"
+        for index, item in enumerate(options.loras, start=1)
     )
 
-    lora_modules = [(item, _collect_lora_modules(tensors)) for item, tensors in loaded_loras]
-    module_keys = sorted(set().union(*(set(modules) for _item, modules in lora_modules)))
+    lora_modules = [
+        (item, _collect_lora_modules(tensors))
+        for item, tensors in loaded
+    ]
+    module_keys = sorted(
+        set().union(*(set(modules) for _item, modules in lora_modules))
+    )
     processed_keys = set()
+
     total = len(module_keys) + 1
+
     for done, module_key in enumerate(module_keys, start=1):
         merged = _merge_lora_module_full(module_key, lora_modules)
         if merged:
@@ -79,16 +245,22 @@ def merge_loras(options: LoraMergeOptions, progress: ProgressCallback | None = N
                 key = _join_lora_key(module_key, part)
                 result[key] = tensor
                 processed_keys.add(key)
+
         if done % 10 == 0:
             progress("Merging LoRA modules", done, total)
 
-    all_keys = sorted(set().union(*(set(tensors) for _item, tensors in loaded_loras)))
+    all_keys = sorted(
+        set().union(*(set(tensors) for _item, tensors in loaded))
+    )
+
     for done, key in enumerate(all_keys, start=1):
         if key in processed_keys:
             continue
-        merged = _merge_lora_key(key, loaded_loras)
+
+        merged = _merge_lora_key(key, loaded)
         if merged is not None:
             result[key] = merged
+
         if done % 25 == 0:
             progress("Merging LoRAs", done, total)
 
@@ -96,24 +268,71 @@ def merge_loras(options: LoraMergeOptions, progress: ProgressCallback | None = N
     _save_safetensors(options.output_path, result, metadata)
     progress("Done", total, total)
 
-
 def merge_loras_np(options: NpLoraOptions, progress: ProgressCallback | None = None) -> None:
     """Fuse one content LoRA and one style LoRA using NP-LoRA soft projection."""
     if progress is None:
         progress = lambda _message, _done, _total: None
+
     if options.mu < 0.0:
         raise MergeError("NP-LoRA projection mu must be non-negative.")
+
     _validate_safetensors(options.content.path, "NP-LoRA content")
     _validate_safetensors(options.style.path, "NP-LoRA style")
     _validate_output(options.output_path)
 
-    content_tensors, content_metadata = _load_safetensors(options.content.path, progress, "Loading NP content LoRA")
-    style_tensors, _style_metadata = _load_safetensors(options.style.path, progress, "Loading NP style LoRA")
+    content_tensors, content_metadata = _load_safetensors(
+        options.content.path,
+        progress,
+        "Loading NP content LoRA",
+    )
+    style_tensors, _style_metadata = _load_safetensors(
+        options.style.path,
+        progress,
+        "Loading NP style LoRA",
+    )
+
+    content_count = infer_block_count_from_lora_keys(content_tensors.keys())
+    style_count = infer_block_count_from_lora_keys(style_tensors.keys())
+    target_count = _effective_lora_architecture(
+        [content_count, style_count],
+        [options.content.strengths, options.style.strengths],
+    )
+
+    content_tensors = _remap_lora_tensors(
+        content_tensors,
+        content_count,
+        target_count,
+    )
+    style_tensors = _remap_lora_tensors(
+        style_tensors,
+        style_count,
+        target_count,
+    )
+
+    content_input = LoraMergeInput(
+        path=options.content.path,
+        strengths=_remap_strengths_to_target(
+            options.content.strengths,
+            content_count,
+            target_count,
+        ),
+    )
+    style_input = LoraMergeInput(
+        path=options.style.path,
+        strengths=_remap_strengths_to_target(
+            options.style.strengths,
+            style_count,
+            target_count,
+        ),
+    )
+
     content_modules = _collect_lora_modules(content_tensors)
     style_modules = _collect_lora_modules(style_tensors)
+
     module_keys = sorted(set(content_modules) | set(style_modules))
     result = {}
     processed_keys = set()
+
     total = len(module_keys) + 1
 
     for done, module_key in enumerate(module_keys, start=1):
@@ -121,35 +340,45 @@ def merge_loras_np(options: NpLoraOptions, progress: ProgressCallback | None = N
             module_key,
             content_modules.get(module_key),
             style_modules.get(module_key),
-            options.content.strengths,
-            options.style.strengths,
+            content_input.strengths,
+            style_input.strengths,
             options.mu,
         )
+
         if merged:
             for part, tensor in merged.items():
                 key = _join_lora_key(module_key, part)
                 result[key] = tensor
                 processed_keys.add(key)
+
         if done % 10 == 0:
             progress("NP-LoRA projection", done, total)
 
-    loaded_loras = [(options.content, content_tensors), (options.style, style_tensors)]
+    loaded_loras = [
+        (content_input, content_tensors),
+        (style_input, style_tensors),
+    ]
+
     all_keys = sorted(set(content_tensors) | set(style_tensors))
+
     for key in all_keys:
         if key in processed_keys:
             continue
+
         merged = _merge_lora_key(key, loaded_loras)
         if merged is not None:
             result[key] = merged
 
     metadata = dict(content_metadata)
     metadata["anima_lora_np_merge"] = (
-        f"content={options.content.path.name};style={options.style.path.name};mu={options.mu:.6g}"
+        f"content={options.content.path.name};"
+        f"style={options.style.path.name};"
+        f"mu={options.mu:.6g}"
     )
+
     progress("Saving NP-LoRA", total - 1, total)
     _save_safetensors(options.output_path, result, metadata)
     progress("Done", total, total)
-
 
 def _lora_strength_for_key(key: str, strengths: dict[int, float]) -> float:
     group, index = detect_lora_group(key)
@@ -310,9 +539,13 @@ def _lora_module_scale(module: dict[str, object], strength: float) -> float:
     return float(strength) * alpha / float(rank)
 
 
-def apply_lora_to_checkpoint(options: CheckpointLoraOptions, progress: ProgressCallback | None = None) -> None:
+def apply_lora_to_checkpoint(
+    options: CheckpointLoraOptions,
+    progress: ProgressCallback | None = None,
+) -> None:
     if progress is None:
         progress = lambda _message, _done, _total: None
+
     _validate_safetensors(options.checkpoint_path, "Checkpoint")
     _validate_safetensors(options.lora_path, "LoRA")
     _validate_output(options.output_path)
@@ -323,38 +556,95 @@ def apply_lora_to_checkpoint(options: CheckpointLoraOptions, progress: ProgressC
         "Loading checkpoint",
         normalize_keys_to_net=True,
     )
-    lora_tensors, _lora_metadata = _load_safetensors(options.lora_path, progress, "Loading LoRA")
+
+    target_block_count = infer_block_count_from_checkpoint_keys(
+        checkpoint.keys()
+    )
+
+    lora_tensors, _lora_metadata = _load_safetensors(
+        options.lora_path,
+        progress,
+        "Loading LoRA",
+    )
+
+    source_block_count = infer_block_count_from_lora_keys(
+        lora_tensors.keys()
+    )
+
+    lora_tensors = _remap_lora_tensors(
+        lora_tensors,
+        source_block_count,
+        target_block_count,
+    )
+
+    block_strengths = _remap_strengths_to_target(
+        options.block_strengths,
+        source_block_count,
+        target_block_count,
+    )
+
     modules = _collect_lora_modules(lora_tensors)
+
     metadata = dict(metadata)
-    metadata["anima_lora_apply"] = f"lora={options.lora_path.name};output_key_format={options.output_key_format}"
+    metadata["anima_lora_apply"] = (
+        f"lora={options.lora_path.name};"
+        f"output_key_format={options.output_key_format}"
+    )
 
     total = len(modules) + 1
+
     for done, (module_key, module) in enumerate(modules.items(), start=1):
         group, index = detect_lora_group(module_key)
+
         if group != "net_blocks" or index is None:
             continue
-        strength = options.block_strengths.get(index, 0.0)
+
+        strength = block_strengths.get(index, 0.0)
+
         if strength <= 0.0:
             continue
+
         target_key = _lora_module_to_checkpoint_key(module_key)
+
         if not target_key or target_key not in checkpoint:
             continue
+
         if "lora_down" not in module or "lora_up" not in module:
             continue
-        delta = _lora_delta(module, checkpoint[target_key], strength)
+
+        delta = _lora_delta(
+            module,
+            checkpoint[target_key],
+            strength,
+        )
+
         if delta is None:
             continue
+
         original_dtype = checkpoint[target_key].dtype
         merged = checkpoint[target_key].to(delta.dtype) + delta
-        checkpoint[target_key] = merged.to(original_dtype) if options.keep_dtype else merged
-        if done % 10 == 0:
-            progress(f"Applying LoRA: {options.lora_path.name}", done, total)
 
-    output_tensors = _normalize_output_keys(checkpoint, options.output_key_format)
+        checkpoint[target_key] = (
+            merged.to(original_dtype)
+            if options.keep_dtype
+            else merged
+        )
+
+        if done % 10 == 0:
+            progress(
+                f"Applying LoRA: {options.lora_path.name}",
+                done,
+                total,
+            )
+
+    output_tensors = _normalize_output_keys(
+        checkpoint,
+        options.output_key_format,
+    )
+
     progress("Saving checkpoint", total - 1, total)
     _save_safetensors(options.output_path, output_tensors, metadata)
     progress("Done", total, total)
-
 
 def _collect_lora_modules(tensors: dict) -> dict[str, dict[str, object]]:
     modules: dict[str, dict[str, object]] = {}

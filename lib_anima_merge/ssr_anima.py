@@ -12,7 +12,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
-from lora_tools import detect_lora_group
+try:
+    from lora_tools import detect_lora_group
+    from architecture import (
+        infer_block_count_from_checkpoint_keys,
+        infer_block_count_from_lora_keys,
+        map_block_index,
+        remap_lora_key,
+    )
+except ImportError:
+    from .lora_tools import detect_lora_group
+    from .architecture import (
+        infer_block_count_from_checkpoint_keys,
+        infer_block_count_from_lora_keys,
+        map_block_index,
+        remap_lora_key,
+    )
 
 
 ProgressCallback = Callable[[str, int, int], None]
@@ -236,20 +251,55 @@ def merge_anima_loras_ssr(options: SsrAnimaOptions, progress: ProgressCallback |
         anima = inference.load_dit_model(base_args, device)
         shared_models = inference.load_shared_models(base_args)
 
+        target_block_count = _infer_dit_block_count(options.dit_path)
+        prepared_inputs = []
         ssr_inputs = []
         for index, item in enumerate(options.loras, start=1):
             raw, loaded_metadata = _load_safetensors(item.path)
             if index == 1:
                 metadata = loaded_metadata
-            raw_inputs.append(raw)
-            ssr_inputs.append(_extract_scaled_pairs(raw, item.strengths))
-            progress(f"Preparing LoRA {index}: {item.path.name}", index, len(options.loras) + 3)
+
+            source_block_count = infer_block_count_from_lora_keys(raw.keys())
+
+            normalized_raw = _remap_lora_tensors(
+                raw,
+                source_block_count,
+                target_block_count,
+            )
+
+            normalized_strengths = _remap_strengths_to_source(
+                item.strengths,
+                source_block_count,
+                target_block_count,
+            )
+
+            prepared_item = SsrAnimaInput(
+                path=item.path,
+                prompt=item.prompt,
+                negative_prompt=item.negative_prompt,
+                strengths=normalized_strengths,
+            )
+
+            raw_inputs.append(normalized_raw)
+            prepared_inputs.append(prepared_item)
+            ssr_inputs.append(
+                _extract_scaled_pairs(
+                    normalized_raw,
+                    normalized_strengths,
+                )
+            )
+
+            progress(
+                f"Preparing LoRA {index}: {item.path.name}",
+                index,
+                len(options.loras) + 3,
+            )
 
         router = _SsrRouter(ssr_inputs, options.lambda_reg)
         if not router.layers:
             raise SsrAnimaError("No compatible 2D Anima UNet LoRA pairs were found.")
 
-        networks, modules = _attach_loras(anima, lora_anima, raw_inputs, options.loras)
+        networks, modules = _attach_loras(anima, lora_anima, raw_inputs, prepared_inputs)
         for name, module in modules.items():
             if name not in router.layers or router.layers[name]["passthrough"]:
                 continue
@@ -271,7 +321,7 @@ def merge_anima_loras_ssr(options: SsrAnimaOptions, progress: ProgressCallback |
             _release_cuda_cache(torch)
 
         progress("Solving SSR routers", len(options.loras) + 1, len(options.loras) + 3)
-        result = _build_output(router.solve(), raw_inputs, options.loras)
+        result = _build_output(router.solve(), raw_inputs, prepared_inputs)
     finally:
         for hook in hooks:
             hook.remove()
@@ -455,6 +505,59 @@ def _make_inference_args(options: SsrAnimaOptions) -> SimpleNamespace:
         flow_shift=options.flow_shift,
         seed=options.seed,
     )
+
+
+def _infer_dit_block_count(path: Path) -> int:
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="pt", device="cpu") as opened:
+        return infer_block_count_from_checkpoint_keys(opened.keys())
+
+
+def _remap_lora_tensors(
+    tensors: dict,
+    source_block_count: int,
+    target_block_count: int,
+) -> dict:
+    if source_block_count == target_block_count:
+        return dict(tensors)
+
+    result = {}
+    for key, tensor in tensors.items():
+        remapped_key = remap_lora_key(
+            key,
+            source_block_count,
+            target_block_count,
+        )
+        if remapped_key is None:
+            continue
+        result[remapped_key] = tensor
+    return result
+
+
+def _remap_strengths_to_source(
+    strengths: dict[int, float],
+    source_block_count: int,
+    target_block_count: int,
+) -> dict[int, float]:
+    """Return strengths indexed for the remapped target architecture."""
+    if source_block_count == target_block_count:
+        return dict(strengths)
+
+    result = {}
+    for target_index in range(target_block_count):
+        source_index = map_block_index(
+            target_index,
+            target_block_count,
+            source_block_count,
+        )
+        result[target_index] = (
+            float(strengths.get(source_index, 0.0))
+            if source_index is not None
+            else 0.0
+        )
+    return result
+
 
 
 def _load_safetensors(path: Path) -> tuple[dict, dict[str, str]]:

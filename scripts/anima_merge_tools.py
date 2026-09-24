@@ -72,7 +72,7 @@ except ImportError:  # allows quick standalone testing outside the webui
     script_callbacks = None
 
 
-NET_BLOCK_COUNT = 28
+NET_BLOCK_COUNT = 40
 LLM_ADAPTER_BLOCK_COUNT = 6
 KNOWN_ERRORS = (MergeError, SsrAnimaError, ValueError, FileNotFoundError)
 
@@ -211,7 +211,7 @@ def _checkpoint_merge_tab():
 
     with gr.Group(visible=False) as hier_group:
         gr.Markdown("**0% = CP1 (base) / 100% = CP2 (merge)**")
-        with gr.Accordion("net.blocks 0-27", open=True):
+        with gr.Accordion("net.blocks 0-39", open=True):
             net_sliders = _block_slider_row(NET_BLOCK_COUNT, "block", 50.0, 100.0)
         with gr.Accordion("net.llm_adapter.blocks 0-5 + unlayered", open=False):
             adapter_sliders = _block_slider_row(LLM_ADAPTER_BLOCK_COUNT, "adapter", 0.0, 100.0)
